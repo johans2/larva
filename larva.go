@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -29,6 +30,7 @@ type Project struct {
 	Name       string            `toml:"name"`
 	Compiler   string            `toml:"compiler"`
 	BuildCache string            `toml:"buildcache"`
+	Jobs       int               `toml:"jobs"` // max parallel compiles; 0 = number of CPUs
 	Vars       map[string]string `toml:"vars"`
 }
 
@@ -214,20 +216,27 @@ func doBuild() {
 		fatalf("no executable target found in larva.toml")
 	}
 
-	// Build dependencies first, then the main target.
+	// Plan every target's compiles up front (deps first, then the main
+	// target), then run them all in one parallel pool: targets don't need each
+	// other's objects until the link, so there's no reason to wait between them.
 	built := map[string][]string{} // target name -> object files
+	var jobs []compileJob
 	for _, dep := range t.Deps {
 		dt, exists := cfg.Targets[dep]
 		if !exists {
 			fatalf("target %q lists unknown dependency %q", mainTarget, dep)
 		}
-		stepStart := time.Now()
-		built[dep] = buildTarget(dep, dt, false)
-		recordStep("compile "+dep, time.Since(stepStart))
+		objs, js := planTarget(dep, dt, false)
+		built[dep] = objs
+		jobs = append(jobs, js...)
 	}
+	objs, js := planTarget(mainTarget, t, true)
+	built[mainTarget] = objs
+	jobs = append(jobs, js...)
+
 	stepStart := time.Now()
-	built[mainTarget] = buildTarget(mainTarget, t, true)
-	recordStep("compile "+mainTarget, time.Since(stepStart))
+	runCompileJobs(jobs, compileJobCount())
+	recordStep(fmt.Sprintf("compile (%d files)", len(jobs)), time.Since(stepStart))
 
 	// Link
 	var allObjects []string
@@ -251,7 +260,18 @@ func doBuild() {
 	printStepSummary()
 }
 
-func buildTarget(name string, t Target, isMain bool) []string {
+// compileJob is one translation unit to compile: the compiler and its full
+// argument list, plus the source it's for (used in error reporting).
+type compileJob struct {
+	src      string
+	compiler string
+	args     []string
+}
+
+// planTarget resolves a target's sources and returns the object files it
+// contributes to the link along with the compiles needed to bring them up to
+// date. Up-to-date sources are reported as skipped here and produce no job.
+func planTarget(name string, t Target, isMain bool) (objects []string, jobs []compileJob) {
 	sources := resolveSources(t)
 	if len(sources) == 0 {
 		// An executable with nothing to compile can't link, so that's fatal;
@@ -261,7 +281,7 @@ func buildTarget(name string, t Target, isMain bool) []string {
 			fatalf("no sources found for executable target %q", name)
 		}
 		printWarn("no sources found for target %q — skipping", name)
-		return nil
+		return nil, nil
 	}
 
 	includes, systemIncludes := resolveIncludes(t)
@@ -269,8 +289,6 @@ func buildTarget(name string, t Target, isMain bool) []string {
 	baseFlags := expandAll(t.Flags)
 	compiler, stdFlag := resolveCompiler(t.Language)
 
-	// Compile each source
-	var objects []string
 	for _, src := range sources {
 		obj := objectPath(src)
 		dep := strings.TrimSuffix(obj, ".o") + ".d"
@@ -287,13 +305,108 @@ func buildTarget(name string, t Target, isMain bool) []string {
 				args = append(args, "-isystem", inc)
 			}
 			args = append(args, src, "-o", obj)
-			run(compiler, args...)
+			jobs = append(jobs, compileJob{src: src, compiler: compiler, args: args})
 		} else {
 			printSkip(filepath.Base(src))
 		}
 		objects = append(objects, obj)
 	}
-	return objects
+	return objects, jobs
+}
+
+// compileJobCount returns how many compiles may run at once: project.jobs if
+// set, otherwise the number of CPUs.
+func compileJobCount() int {
+	if cfg.Project.Jobs < 0 {
+		fatalf("project.jobs must be >= 0 (0 means one per CPU), got %d", cfg.Project.Jobs)
+	}
+	if cfg.Project.Jobs > 0 {
+		return cfg.Project.Jobs
+	}
+	return runtime.NumCPU()
+}
+
+// runCompileJobs runs the given compiles with at most n in flight. Each job's
+// compiler output is buffered and printed as one block when it finishes, so
+// diagnostics from concurrent compiles never interleave. On the first failure
+// no new jobs are started; the ones already running finish, then the build
+// aborts listing every file that failed.
+func runCompileJobs(jobs []compileJob, n int) {
+	if len(jobs) == 0 {
+		return
+	}
+	n = max(1, min(n, len(jobs)))
+
+	// Compiler output is captured rather than sent to the terminal, so gcc and
+	// clang would drop their colors; ask for them explicitly when we're on one.
+	colorFlag := ""
+	if isTerminal(os.Stdout) {
+		colorFlag = "-fdiagnostics-color=always"
+	}
+
+	var (
+		outMu  sync.Mutex // serializes all printing
+		failMu sync.Mutex
+		failed []string
+		wg     sync.WaitGroup
+	)
+	queue := make(chan compileJob)
+
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range queue {
+				args := job.args
+				if colorFlag != "" {
+					args = append([]string{colorFlag}, args...)
+				}
+				outMu.Lock()
+				printCmd(job.compiler, strings.Join(job.args, " "))
+				outMu.Unlock()
+
+				out, err := exec.Command(job.compiler, args...).CombinedOutput()
+
+				if len(out) > 0 || err != nil {
+					outMu.Lock()
+					os.Stderr.Write(out)
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "%s %s: %v\n", errclr("error:"), job.src, err)
+					}
+					outMu.Unlock()
+				}
+				if err != nil {
+					failMu.Lock()
+					failed = append(failed, job.src)
+					failMu.Unlock()
+				}
+			}
+		}()
+	}
+
+	for _, job := range jobs {
+		failMu.Lock()
+		stop := len(failed) > 0
+		failMu.Unlock()
+		if stop {
+			break
+		}
+		queue <- job
+	}
+	close(queue)
+	wg.Wait()
+
+	if len(failed) > 0 {
+		sort.Strings(failed)
+		fatalf("compilation failed: %s", strings.Join(failed, ", "))
+	}
+}
+
+// isTerminal reports whether f is attached to a terminal/console rather than
+// a pipe or file.
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
 func linkTarget(t Target, objects []string) {

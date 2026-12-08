@@ -60,6 +60,7 @@ Flags: `--help` / `-h`, `--version` / `-v`.
 name     = "myapp"
 compiler = "gcc"           # or "clang"
 buildcache = ".cache"      # where .o and .d files live (defaults to output dir)
+jobs     = 0               # parallel compiles; 0 or unset = one per CPU
 
 [project.vars]
 # Available as {assets} inside flags and post-build commands
@@ -136,6 +137,8 @@ steps = [
 - `compiler` — `gcc` (default) or `clang`.
 - `buildcache` — where `.o` / `.d` files are cached, split per platform/mode as
   `buildcache/<os>/<mode>`. Defaults to the mode-specific `output` dir if unset.
+- `jobs` — max number of sources compiled in parallel. `0` or unset uses one per
+  CPU; set `1` for a sequential build.
 - `vars` — user-defined substitutions. Referenced as `{name}` in flags and commands.
 
 **`[targets.<name>]`**
@@ -187,6 +190,10 @@ Debug and release artifacts are kept apart so one never clobbers the other:
 ## How builds work
 
 - Object files land in `buildcache` (or `output` if unset), split per build mode.
+- Sources from all targets compile in parallel (up to `jobs` at once). Each
+  file's compiler output is printed as one block when it finishes. After the
+  first failure no new compiles start; the build stops once the running ones
+  finish and lists every file that failed.
 - Incremental: each source has a `.d` file generated with `-MMD`, so header
   edits trigger re-compilation of just the affected translation units.
 - Dependencies (`deps`) are built first, then the main target, then linked.
